@@ -130,11 +130,23 @@ around the delta hedge (0.97 ± 0.04 vs 0.99), as expected when delta hedging is
 
 ![Deep hedging for several training seeds](figures/training_seeds.png)
 
+### Better inputs near maturity
+
+The Black–Scholes delta depends on S and τ almost only through log(S/K)/√τ. Close to maturity it
+becomes almost a step function of log(S/K), which the network with the basic inputs log(S/K) and τ
+learned poorly. With the scaled inputs log(S/K)/√τ and τ/T, the hedge has a similar shape on every
+day: the network now follows the delta until maturity (mean gap on the last day 0.02 instead of 0.10).
+The risk is lower for all 5 training seeds and all cost levels (CVaR 2.13 instead of 2.21 at 0.5% costs), 
+and the results barely depend on the training seed (standard devation is 0.003).
+
+![Basic vs scaled inputs](figures/scaled_inputs_cvar.png)
+![Learned hedge vs delta](figures/scaled_inputs_delta.png)
+
 ## Extensions
 
--[x] Repeat the training with several seeds.
--[ ] Better inputs near maturity.
--[ ] Other risk measures.
+- [x] Repeat the training with several seeds.
+- [x] Better inputs near maturity.
+- [ ] Other risk measures.
 
 ## Future work
 
@@ -187,9 +199,10 @@ python experiments/03_cost_aware_hedging.py # Leland and Whalley–Wilmott
 python experiments/04_deep_hedging.py       # deep hedging vs classical strategies
 python experiments/05_heston_hedging.py     # hedging under Heston stochastic volatility
 python experiments/06_training_seeds.py     # deep hedging results for several training seeds
+python experiments/07_scaled_inputs.py      # better network inputs near maturity
 ```
 
-Experiments 00–03 take seconds to about a minute. Experiments 04–06 train neural
+Experiments 00–03 take seconds to about a minute. Experiments 04–07 train neural
 networks, which takes a few minutes per network on a laptop CPU. The trained networks are
 saved in `models/` and reused on later runs. Delete that folder to retrain from scratch.
 

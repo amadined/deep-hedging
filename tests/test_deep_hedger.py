@@ -422,3 +422,91 @@ def test_heston_training_is_reproducible_with_seed():
     _, losses_b = train_hedger_heston(cost=0.001, seed=3, **{**FAST_HESTON, "n_iters": 5})
     assert losses_a == losses_b
 
+
+
+# ===========================================================================
+# Scaled inputs (log(S/K) / sqrt(tau) and tau / T)
+# ===========================================================================
+
+def test_scaled_model_inputs_are_correct():
+    # Column 0 = log(S_j / K) / sqrt(tau_j), column 1 = tau_j / T, column 2 = previous position
+    torch.manual_seed(0)
+    model = DeepHedger(k=K, T=T, scaled_inputs=True)
+    paths = _paths(10)
+    inputs = []
+    hook = model.net.register_forward_hook(lambda module, args, output: inputs.append(args[0]))
+    with torch.no_grad():
+        deltas = model(paths)
+    hook.remove()
+
+    assert len(inputs) == N_STEPS
+    dt = T / N_STEPS
+    for j, x in enumerate(inputs):
+        tau = T - j * dt
+        assert torch.allclose(x[:, 0], torch.log(paths[:, j] / K) / np.sqrt(tau))
+        assert torch.allclose(x[:, 1], torch.full((10,), tau / T))
+        previous = torch.zeros(10) if j == 0 else deltas[:, j - 1]
+        assert torch.allclose(x[:, 2], previous)
+
+
+def test_scaled_time_input_goes_from_one_towards_zero():
+    torch.manual_seed(0)
+    model = DeepHedger(k=K, T=T, scaled_inputs=True)
+    inputs = []
+    hook = model.net.register_forward_hook(lambda module, args, output: inputs.append(args[0]))
+    with torch.no_grad():
+        model(_paths(5))
+    hook.remove()
+    assert inputs[0][0, 1].item() == pytest.approx(1.0)
+    assert inputs[-1][0, 1].item() == pytest.approx(1 / N_STEPS)
+
+
+def test_scaled_model_same_number_of_weights_and_finite_output():
+    torch.manual_seed(0)
+    model = DeepHedger(k=K, T=T, scaled_inputs=True)
+    assert sum(p.numel() for p in model.parameters()) == 1217
+    deltas = model(_paths(50))
+    assert deltas.shape == (50, N_STEPS)
+    assert torch.all(torch.isfinite(deltas))
+
+
+def test_scaled_model_has_no_look_ahead():
+    torch.manual_seed(0)
+    model = DeepHedger(k=K, T=T, scaled_inputs=True)
+    paths = _paths(20)
+    changed = paths.clone()
+    changed[:, -1] *= 2.0
+    with torch.no_grad():
+        assert torch.equal(model(paths), model(changed))
+
+
+def test_scaled_model_with_variance_input():
+    # Scaled inputs and the volatility input can be combined
+    torch.manual_seed(0)
+    model = DeepHedger(k=K, T=T, use_variance=True, scaled_inputs=True)
+    paths, variances = _heston_paths(10)
+    inputs = []
+    hook = model.net.register_forward_hook(lambda module, args, output: inputs.append(args[0]))
+    with torch.no_grad():
+        model(paths, variances)
+    hook.remove()
+    j, dt = 7, T / N_STEPS
+    assert inputs[j].shape == (10, 4)
+    assert torch.allclose(inputs[j][:, 0], torch.log(paths[:, j] / K) / np.sqrt(T - j * dt))
+    assert torch.allclose(inputs[j][:, 3], torch.sqrt(torch.clamp(variances[:, j], min=0)))
+
+
+@pytest.mark.parametrize("trainer", ["gbm", "heston"])
+def test_training_passes_scaled_inputs_to_the_model(trainer):
+    if trainer == "gbm":
+        model, _ = train_hedger(cost=0.001, scaled_inputs=True, **{**FAST, "n_iters": 2})
+    else:
+        model, _ = train_hedger_heston(cost=0.001, scaled_inputs=True, **{**FAST_HESTON, "n_iters": 2})
+    assert model.scaled_inputs
+
+
+def test_short_training_with_scaled_inputs_gets_close_to_delta_hedging():
+    trained, _ = train_hedger(cost=0.001, scaled_inputs=True, **FAST)
+    cvar_deep = _cvar_on_test_paths(lambda p: deep_hedge_strategy(trained, p), 0.001)
+    cvar_delta = _cvar_on_test_paths(lambda p: bs_delta_strategy(p, 100, T, 0.0, 0.2), 0.001)
+    assert cvar_deep < 1.15 * cvar_delta

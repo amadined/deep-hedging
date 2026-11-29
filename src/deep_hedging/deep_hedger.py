@@ -60,11 +60,19 @@ class DeepHedger(nn.Module):
     input. This is meant for stochastic volatility models such as Heston,
     where the variance changes over time and can be observed by the hedger.
 
+    With scaled_inputs=True, the first two inputs are replaced by
+    log(S_j / K) / sqrt(tau_j) and tau_j / T, where tau_j = T - t_j is the
+    time to maturity. The Black-Scholes delta depends on S and tau almost
+    only through log(S / K) / sqrt(tau), so with this input the hedge looks
+    similar on every day, which makes it much easier to learn near maturity.
+
     Input of __init__:
         k               strike
         T               time to maturity in years at t_0
         hidden          neurons per hidden layer
         use_variance    if True, the volatility sqrt(v_j) is a fourth input
+        scaled_inputs   if True, use log(S_j / K) / sqrt(tau_j) and tau_j / T
+                        instead of log(S_j / K) and tau_j
     Input of forward:
         paths           prices at t_0, ..., t_N, tensor of shape (n_paths, N + 1)
         variances       variances at t_0, ..., t_N, same shape as paths;
@@ -73,11 +81,12 @@ class DeepHedger(nn.Module):
         deltas          positions, tensor of shape (n_paths, N)
     """
 
-    def __init__(self, k, T, hidden=32, use_variance=False):
+    def __init__(self, k, T, hidden=32, use_variance=False, scaled_inputs=False):
         super().__init__()
         self.k = k
         self.T = T
         self.use_variance = use_variance
+        self.scaled_inputs = scaled_inputs
         n_inputs = 4 if use_variance else 3
         self.net = nn.Sequential(
             nn.Linear(n_inputs, hidden),
@@ -100,8 +109,17 @@ class DeepHedger(nn.Module):
 
         for j in range(n_steps):
             log_moneyness = torch.log(paths[:, j] / self.k)                     # log(S_j / K) for all paths, shape (n_paths,)
-            tau = torch.full((n_paths,), self.T - j * dt, dtype=paths.dtype)    # time left at t_j
-            features = [log_moneyness, tau, prev]
+            tau = self.T - j * dt                                               # time left at t_j (> 0 for j < N)
+
+            if self.scaled_inputs:
+                # Scaled like d1 in the Black-Scholes formula: the hedge then has
+                # a similar shape on every day, also close to maturity.
+                moneyness_input = log_moneyness / np.sqrt(tau)
+                time_input = torch.full((n_paths,), tau / self.T, dtype=paths.dtype)
+            else:
+                moneyness_input = log_moneyness
+                time_input = torch.full((n_paths,), tau, dtype=paths.dtype)
+            features = [moneyness_input, time_input, prev]
 
             if self.use_variance:
                 # Volatility instead of variance: closer in scale to the other inputs.
@@ -172,6 +190,7 @@ def train_hedger(
     hidden=32,
     seed=0,
     print_every=100,
+    scaled_inputs=False,
 ):
     """
     Train a DeepHedger on simulated Black-Scholes (GBM) paths by minimising
@@ -193,12 +212,13 @@ def train_hedger(
         hidden          neurons per hidden layer
         seed            seed for the initial weights and the training paths
         print_every     print the loss every this many iterations (0 = never)
+        scaled_inputs   if True, the network uses the scaled inputs (see DeepHedger)
     Output:
         model           the trained DeepHedger
         losses          list with the training loss of every iteration
     """
     torch.manual_seed(seed)
-    model = DeepHedger(k, T, hidden)
+    model = DeepHedger(k, T, hidden, scaled_inputs=scaled_inputs)
     p0 = call_price(s0, k, T, r, sigma)
 
     def sample_batch(i):
@@ -228,6 +248,7 @@ def train_hedger_heston(
     hidden=32,
     seed=0,
     print_every=100,
+    scaled_inputs=False,
 ):
     """
     Train a DeepHedger on simulated Heston paths by minimising the CVaR of
@@ -248,7 +269,7 @@ def train_hedger_heston(
         losses          list with the training loss of every iteration
     """
     torch.manual_seed(seed)
-    model = DeepHedger(k, T, hidden, use_variance=use_variance)
+    model = DeepHedger(k, T, hidden, use_variance=use_variance, scaled_inputs=scaled_inputs)
     p0 = heston_call_price(s0, k, T, r, **heston)
 
     def sample_batch(i):
