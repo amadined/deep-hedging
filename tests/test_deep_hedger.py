@@ -8,7 +8,9 @@ from deep_hedging.deep_hedger import (
     DeepHedger,
     cvar_torch,
     deep_hedge_strategy,
+    entropic_torch,
     hedge_pnl_torch,
+    make_risk_loss,
     train_hedger,
     train_hedger_heston,
 )
@@ -16,7 +18,7 @@ from deep_hedging.hedging import hedge_pnl
 from deep_hedging.models.gbm import simulate_gbm
 from deep_hedging.models.heston import simulate_heston
 from deep_hedging.monte_carlo import call_payoff
-from deep_hedging.risk import cvar
+from deep_hedging.risk import cvar, entropic_risk
 
 
 # ===========================================================================
@@ -510,3 +512,66 @@ def test_short_training_with_scaled_inputs_gets_close_to_delta_hedging():
     cvar_deep = _cvar_on_test_paths(lambda p: deep_hedge_strategy(trained, p), 0.001)
     cvar_delta = _cvar_on_test_paths(lambda p: bs_delta_strategy(p, 100, T, 0.0, 0.2), 0.001)
     assert cvar_deep < 1.15 * cvar_delta
+
+
+# ===========================================================================
+# Other risk measures as training loss
+# ===========================================================================
+
+def test_entropic_torch_matches_numpy_version():
+    rng = np.random.default_rng(3)
+    pnl = rng.standard_normal(10_000)
+    for lam in [0.1, 1.0, 10.0]:
+        result = entropic_torch(torch.tensor(pnl, dtype=torch.float64), lam).item()
+        assert result == pytest.approx(entropic_risk(pnl, lam), rel=1e-9)
+
+
+def test_entropic_torch_is_stable_and_differentiable():
+    pnl = torch.tensor([-50.0, 0.0, 10.0], requires_grad=True)
+    loss = entropic_torch(pnl, 1000.0)
+    assert torch.isfinite(loss)
+    loss.backward()
+    # Almost all weight is on the worst path
+    assert pnl.grad[0].item() == pytest.approx(-1.0, abs=1e-6)
+
+
+def test_make_risk_loss():
+    pnl = -torch.arange(1.0, 101.0)
+    assert make_risk_loss("cvar", alpha=0.95)(pnl).item() == pytest.approx(98.0)
+    assert make_risk_loss("cvar", alpha=0.90)(pnl).item() == pytest.approx(95.5)
+    assert make_risk_loss("entropic", risk_aversion=1.0)(pnl).item() == pytest.approx(
+        entropic_risk(pnl.numpy(), 1.0), rel=1e-5)
+    with pytest.raises(ValueError):
+        make_risk_loss("variance")
+    with pytest.raises(ValueError):
+        make_risk_loss("entropic", risk_aversion=-1.0)
+
+
+def test_default_training_loss_is_unchanged():
+    # risk_measure="cvar" is the default: same losses as before this option existed
+    _, losses_default = train_hedger(cost=0.001, **{**FAST, "n_iters": 5})
+    _, losses_cvar = train_hedger(cost=0.001, risk_measure="cvar", **{**FAST, "n_iters": 5})
+    assert losses_default == losses_cvar
+
+
+def test_training_with_entropic_risk_reduces_the_risk():
+    torch.manual_seed(0)
+    untrained = DeepHedger(k=100, T=T)
+    trained, losses = train_hedger(cost=0.001, risk_measure="entropic", risk_aversion=1.0, **FAST)
+    assert all(np.isfinite(losses))
+    paths = simulate_gbm(100, 0.0, 0.2, T, FAST["n_steps"], 5000, seed=0)
+    p0 = call_price(100, 100, T, 0.0, 0.2)
+    payoff = call_payoff(paths[:, -1], 100)
+
+    def risk(model):
+        return entropic_risk(hedge_pnl(paths, deep_hedge_strategy(model, paths), payoff, p0, 0.001), 1.0)
+
+    assert risk(trained) < 0.5 * risk(untrained)
+
+
+def test_training_with_different_cvar_levels_uses_alpha():
+    # Training with alpha = 0.90 and 0.99 must give different networks
+    _, losses_90 = train_hedger(cost=0.001, alpha=0.90, **{**FAST, "n_iters": 5})
+    _, losses_99 = train_hedger(cost=0.001, alpha=0.99, **{**FAST, "n_iters": 5})
+    assert losses_90 != losses_99
+

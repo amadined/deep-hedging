@@ -13,7 +13,7 @@ from deep_hedging.hedging import hedge_pnl
 from deep_hedging.models.gbm import simulate_gbm
 from deep_hedging.models.heston import simulate_heston
 from deep_hedging.monte_carlo import call_payoff
-from deep_hedging.risk import cvar, summarize, var
+from deep_hedging.risk import cvar, entropic_risk, summarize, var
 
 
 # ===========================================================================
@@ -366,4 +366,46 @@ def test_current_vol_delta_has_no_look_ahead():
         bs_delta_strategy_current_vol(paths, variances, K, T, 0.0),
         bs_delta_strategy_current_vol(paths, changed, K, T, 0.0),
     )
+
+
+# ===========================================================================
+# Entropic risk measure
+# ===========================================================================
+
+def test_entropic_risk_of_a_constant_pnl_is_the_loss():
+    # If every path has the same P&L, there is no risk beyond that loss
+    assert entropic_risk(np.full(100, -2.5), risk_aversion=3.0) == pytest.approx(2.5)
+
+
+def test_entropic_risk_of_a_normal_pnl():
+    # Known formula: for P&L ~ N(m, s^2), the entropic risk is -m + lam * s^2 / 2
+    rng = np.random.default_rng(0)
+    m, s, lam = -0.5, 0.8, 2.0
+    pnl = m + s * rng.standard_normal(2_000_000)
+    assert entropic_risk(pnl, lam) == pytest.approx(-m + lam * s**2 / 2, rel=0.01)
+
+
+def test_entropic_risk_moves_from_mean_loss_to_worst_loss():
+    rng = np.random.default_rng(1)
+    pnl = rng.standard_normal(10_000)
+    # Small risk aversion: close to the mean loss
+    assert entropic_risk(pnl, 1e-4) == pytest.approx(-pnl.mean(), abs=1e-3)
+    # Increasing risk aversion: more weight on large losses
+    values = [entropic_risk(pnl, lam) for lam in [0.1, 1.0, 10.0, 100.0]]
+    assert all(a < b for a, b in zip(values, values[1:]))
+    # Never more than the worst loss
+    assert values[-1] <= -pnl.min() + 1e-12
+
+
+def test_entropic_risk_does_not_overflow():
+    # exp(1000 * 50) would overflow without the log-sum-exp trick
+    pnl = np.array([-50.0, 0.0, 10.0])
+    result = entropic_risk(pnl, risk_aversion=1000.0)
+    assert np.isfinite(result)
+    assert result == pytest.approx(50.0, abs=0.01)
+
+
+def test_entropic_risk_needs_positive_risk_aversion():
+    with pytest.raises(ValueError):
+        entropic_risk([1.0, 2.0], risk_aversion=0.0)
 

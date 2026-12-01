@@ -2,8 +2,9 @@
 Deep hedging (Buehler, Gonon, Teichmann and Wood, 2019) with PyTorch.
 
 A neural network chooses the hedge position at each time step. It is trained
-by minimising the CVaR of the hedging losses on simulated paths, with the P&L
-computed in PyTorch so gradients flow through the whole trading period.
+by minimising a risk measure (CVaR by default, or the entropic risk measure)
+of the hedging losses on simulated paths, with the P&L computed in PyTorch so
+gradients flow through the whole trading period.
 """
 
 import numpy as np
@@ -43,8 +44,42 @@ def cvar_torch(pnl, alpha=0.95):
     """
     n = pnl.shape[0]
     losses = -pnl
-    k = max(1, int((1 - alpha) * n))
+    # round() instead of int(): (1 - 0.9) * 100 is 9.999999999999998 in floating
+    # point, and int() would cut it down to 9 paths instead of 10
+    k = max(1, round((1 - alpha) * n))
     return torch.topk(losses, k).values.mean()
+
+
+def entropic_torch(pnl, risk_aversion=1.0):
+    """
+    Entropic risk of the losses -pnl, (1 / lam) * log mean(exp(lam * losses)),
+    in PyTorch. Same formula as risk.entropic_risk; torch.logsumexp keeps it
+    numerically stable. Differentiable, can be used as the training loss.
+    """
+    losses = -pnl
+    n = losses.shape[0]
+    return (torch.logsumexp(risk_aversion * losses, dim=0) - np.log(n)) / risk_aversion
+
+
+def make_risk_loss(risk_measure="cvar", alpha=0.95, risk_aversion=1.0):
+    """
+    The training loss as a function pnl -> number.
+
+    Input:
+        risk_measure    "cvar" (CVaR at level alpha) or "entropic"
+                        (entropic risk with the given risk aversion)
+        alpha           CVaR level, used if risk_measure is "cvar"
+        risk_aversion   lam > 0, used if risk_measure is "entropic"
+    Output:
+        function that maps a tensor of P&Ls to the loss (a tensor with one value)
+    """
+    if risk_measure == "cvar":
+        return lambda pnl: cvar_torch(pnl, alpha)
+    if risk_measure == "entropic":
+        if risk_aversion <= 0:
+            raise ValueError("risk_aversion must be positive")
+        return lambda pnl: entropic_torch(pnl, risk_aversion)
+    raise ValueError(f"unknown risk measure {risk_measure!r}, use 'cvar' or 'entropic'")
 
 
 class DeepHedger(nn.Module):
@@ -135,7 +170,7 @@ class DeepHedger(nn.Module):
         return torch.stack(deltas, dim=1)                                       # (n_paths, n_steps)
 
 
-def _train_loop(model, sample_batch, p0, k, cost, n_iters, lr, alpha, print_every):
+def _train_loop(model, sample_batch, p0, k, cost, n_iters, lr, risk_loss, print_every):
     """
     Training loop shared by train_hedger and train_hedger_heston.
 
@@ -148,7 +183,7 @@ def _train_loop(model, sample_batch, p0, k, cost, n_iters, lr, alpha, print_ever
         cost            proportional transaction cost rate c
         n_iters         number of training iterations (optimiser steps)
         lr              learning rate of Adam
-        alpha           CVaR level of the loss
+        risk_loss       function pnl -> loss, from make_risk_loss
         print_every     print the loss every this many iterations (0 = never)
     Output:
         losses          list with the training loss of every iteration
@@ -162,7 +197,7 @@ def _train_loop(model, sample_batch, p0, k, cost, n_iters, lr, alpha, print_ever
 
         deltas = model(paths, variances)
         pnl = hedge_pnl_torch(paths, deltas, payoff, p0, cost)
-        loss = cvar_torch(pnl, alpha)
+        loss = risk_loss(pnl)
 
         optimizer.zero_grad()
         loss.backward()
@@ -170,7 +205,7 @@ def _train_loop(model, sample_batch, p0, k, cost, n_iters, lr, alpha, print_ever
 
         losses.append(loss.item())
         if print_every and i % print_every == 0:
-            print(f"iteration {i:5d}   CVaR loss {loss.item():.4f}")
+            print(f"iteration {i:5d}   loss {loss.item():.4f}")
 
     return losses
 
@@ -191,6 +226,8 @@ def train_hedger(
     seed=0,
     print_every=100,
     scaled_inputs=False,
+    risk_measure="cvar",
+    risk_aversion=1.0,
 ):
     """
     Train a DeepHedger on simulated Black-Scholes (GBM) paths by minimising
@@ -213,6 +250,8 @@ def train_hedger(
         seed            seed for the initial weights and the training paths
         print_every     print the loss every this many iterations (0 = never)
         scaled_inputs   if True, the network uses the scaled inputs (see DeepHedger)
+        risk_measure    training loss: "cvar" (default, level alpha) or "entropic"
+        risk_aversion   lam > 0 of the entropic risk measure
     Output:
         model           the trained DeepHedger
         losses          list with the training loss of every iteration
@@ -228,7 +267,8 @@ def train_hedger(
         paths = simulate_gbm(s0, r, sigma, T, n_steps, batch_size, seed=path_seed)
         return torch.tensor(paths, dtype=torch.float32), None
 
-    losses = _train_loop(model, sample_batch, p0, k, cost, n_iters, lr, alpha, print_every)
+    risk_loss = make_risk_loss(risk_measure, alpha, risk_aversion)
+    losses = _train_loop(model, sample_batch, p0, k, cost, n_iters, lr, risk_loss, print_every)
     return model, losses
 
 
@@ -249,6 +289,8 @@ def train_hedger_heston(
     seed=0,
     print_every=100,
     scaled_inputs=False,
+    risk_measure="cvar",
+    risk_aversion=1.0,
 ):
     """
     Train a DeepHedger on simulated Heston paths by minimising the CVaR of
@@ -280,7 +322,8 @@ def train_hedger_heston(
         return (torch.tensor(paths, dtype=torch.float32),
                 torch.tensor(variances, dtype=torch.float32))
 
-    losses = _train_loop(model, sample_batch, p0, k, cost, n_iters, lr, alpha, print_every)
+    risk_loss = make_risk_loss(risk_measure, alpha, risk_aversion)
+    losses = _train_loop(model, sample_batch, p0, k, cost, n_iters, lr, risk_loss, print_every)
     return model, losses
 
 

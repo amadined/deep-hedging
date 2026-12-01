@@ -142,11 +142,18 @@ and the results barely depend on the training seed (standard devation is 0.003).
 ![Basic vs scaled inputs](figures/scaled_inputs_cvar.png)
 ![Learned hedge vs delta](figures/scaled_inputs_delta.png)
 
+### Other risk measures
+
+The networks above minimise CVaR 95%. Training with other risk measures shows that this choice decides the hedging style. With the entropic risk measure ρ = (1/λ)·log E[exp(λ·loss)], a small risk aversion (λ = 0.1) almost ignores the tail: the network trades only 0.8 shares per path, has the lowest mean loss (0.41), but a CVaR 99% of 9.6. Increasing λ moves the network towards full hedging. Evaluated with every measure, each network is best in the measure it was trained for in 6 of 8 cases. The exceptions are entropic λ = 3 and 10, where a few extreme paths dominate the gradient and the CVaR-trained networks do slightly better.
+
+![Risk measure tradeoff](figures/risk_measures_tradeoff.png)
+![Risk measure matrix](figures/risk_measures_matrix.png)
+
 ## Extensions
 
 - [x] Repeat the training with several seeds.
 - [x] Better inputs near maturity.
-- [ ] Other risk measures.
+- [x] Other risk measures.
 
 ## Future work
 
@@ -164,7 +171,7 @@ src/deep_hedging/
 ├── heston_pricing.py    semi-analytic Heston prices (characteristic function)
 ├── monte_carlo.py       payoffs and Monte Carlo pricing with standard errors
 ├── hedging.py           P&L of a hedged short option and trading volume (NumPy)
-├── risk.py              VaR, CVaR and summary statistics of the P&L
+├── risk.py              VaR, CVaR, entropic risk and summary statistics of the P&L
 ├── baselines.py         classical strategies: delta, Leland, Whalley–Wilmott
 ├── deep_hedger.py       neural hedging strategy and its training (PyTorch)
 └── models/
@@ -173,7 +180,7 @@ src/deep_hedging/
 tests/                   unit tests against known theory and hand-checked examples
 experiments/             one script per experiment, writes to figures/
 figures/                 generated plots
-models/                  trained networks (created by experiments 04 and 05, not in git)
+models/                  trained networks (created by experiments 04–08, not in git)
 ```
 
 ## Setup
@@ -200,9 +207,10 @@ python experiments/04_deep_hedging.py       # deep hedging vs classical strategi
 python experiments/05_heston_hedging.py     # hedging under Heston stochastic volatility
 python experiments/06_training_seeds.py     # deep hedging results for several training seeds
 python experiments/07_scaled_inputs.py      # better network inputs near maturity
+python experiments/08_risk_measures.py      # training with other risk measures (CVaR levels, entropic risk)
 ```
 
-Experiments 00–03 take seconds to about a minute. Experiments 04–07 train neural
+Experiments 00–03 take seconds to about a minute. Experiments 04–08 train neural
 networks, which takes a few minutes per network on a laptop CPU. The trained networks are
 saved in `models/` and reused on later runs. Delete that folder to retrain from scratch.
 
